@@ -1,159 +1,144 @@
-# VhdxFromFolder
+# VHDX from Folder
 
-A Windows PowerShell script that creates an NTFS-formatted `.vhdx` file sized to contain a source folder, mounts it, and copies the folder into it.
+Pack a folder into an NTFS‑formatted **VHDX** virtual disk, sized automatically to fit its contents. This is handy for storing game installs or other large folders as a single file that mounts in Windows with a double‑click.
 
-The resulting VHDX can be read or written while mounted and is suitable for moving folders that contain many files.
+There are two scripts that do the same job:
 
-## Features
+| Script | Runs on | Builds the disk with |
+|---|---|---|
+| `VhdxFromFolder_v.2.ps1` | Windows (PowerShell, admin) | `diskpart` + `robocopy` |
+| `vhdx_from_folder.sh` | Linux / **Unraid** (root) | `qemu-img`, `sfdisk`, `mkntfs`, `ntfs-3g` + `rsync` |
 
-- Automatically calculates the required VHDX size from the source folder
-- Creates expandable VHDX files by default
-- Supports fixed/preallocated VHDX files
-- Formats the virtual disk as NTFS
-- Assigns a specific drive letter or automatically selects the first free letter
-- Supports copying only folder contents or preserving the folder name
-- Uses Robocopy for resilient copying
-- Can leave the VHDX mounted or detach it automatically
+Both produce the same result: a VHDX with an MBR partition table, one primary NTFS partition (4 KB clusters), and your folder copied inside.
 
-## Requirements
+---
 
-- Windows with PowerShell
-- Administrator privileges
-- DiskPart and Robocopy (provided by Windows)
-- NTFS support
+## How the size is calculated
 
-The script must be run in an elevated PowerShell window. Creating and mounting VHDX files requires elevation.
+Both scripts use the same formula, so the disk is only as big as it needs to be:
 
-## Download
+1. **Size on disk**: every file is rounded up to the 4 KB NTFS cluster size.
+2. **NTFS metadata**: about 2 KB per file and folder (MFT record and index).
+3. **Safety margin**: `ExtraPercent` on top (default **3 %**).
+4. **Headroom**: plus `ExtraMB` for the NTFS journal and other metadata (default **128 MB**).
+5. Rounded up to whole MB, with a minimum of 64 MB.
 
-```powershell
-git clone https://github.com/sharicov/VhdxFromFolder.git
-cd VhdxFromFolder
-```
+By default the VHDX is **dynamic** (expandable), so the file only takes up as much space as the data in it. Use the fixed option if you want it preallocated.
 
-Alternatively, download `VhdxFromFolder_v.2.ps1` from this repository and save it locally.
+---
 
-## Execution Policy
+## Windows: `VhdxFromFolder_v.2.ps1`
 
-Windows may block locally created or downloaded PowerShell scripts. To enable local scripts for the current user:
+### Requirements
+- Windows 10/11 with PowerShell 5.1 or later
+- **Run as administrator.** Creating and mounting a VHDX needs elevation.
+
+### First-time setup
+Windows blocks PowerShell scripts by default. Allow local scripts once for your user, from an admin PowerShell window:
 
 ```powershell
 Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+Unblock-File -Path .\VhdxFromFolder_v.2.ps1   # if downloaded from the internet
 ```
 
-For a downloaded script, remove the downloaded-file warning:
-
-```powershell
-Unblock-File -Path .\VhdxFromFolder_v.2.ps1
-```
-
-You can also run the script once without changing the execution policy:
+Or run it once without changing any policy:
 
 ```powershell
 powershell.exe -ExecutionPolicy Bypass -File .\VhdxFromFolder_v.2.ps1 "D:\Some Folder"
 ```
 
-## Usage
+> An elevated window starts in `C:\Windows\System32`, so `cd` to the script's folder first or use full paths.
 
-Open PowerShell as administrator, change to the script directory, and run:
-
-```powershell
-.\VhdxFromFolder_v.2.ps1 -SourceFolder "D:\Path\To\Folder"
-```
-
-An elevated PowerShell prompt usually starts in `C:\Windows\System32`, so change to the script directory first:
-
-```powershell
-cd "C:\Path\To\VhdxFromFolder"
-```
-
-### Examples
-
-Create a VHDX, mount it, and copy the folder while preserving the folder name:
+### Usage
 
 ```powershell
 .\VhdxFromFolder_v.2.ps1 -SourceFolder "D:\Games\Graveyard Keeper 2" -VhdxPath "E:\Graveyard.Keeper.2.vhdx" -DriveLetter V
-```
-
-Copy only the contents of a folder and detach the VHDX when finished:
-
-```powershell
 .\VhdxFromFolder_v.2.ps1 "D:\Games\Graveyard Keeper 2" -ContentsOnly -Detach
 ```
 
-Create a fixed, preallocated VHDX:
+### Parameters
 
-```powershell
-.\VhdxFromFolder_v.2.ps1 -SourceFolder "D:\Data" -Fixed
+| Parameter | Description | Default |
+|---|---|---|
+| `-SourceFolder` | Folder to package (positional, required) | – |
+| `-VhdxPath` | Full path of the VHDX to create | `<parent of source>\<FolderName>.vhdx` |
+| `-Label` | NTFS volume label (max 32 chars) | folder name |
+| `-DriveLetter` | Drive letter to assign, e.g. `V` | first free letter |
+| `-Fixed` | Create a preallocated (fixed) VHDX; much slower | dynamic |
+| `-ExtraPercent` | Safety margin in percent (0–100) | `3` |
+| `-ExtraMB` | Extra headroom in MB | `128` |
+| `-ContentsOnly` | Copy the folder's *contents* to the VHDX root instead of the folder itself | off |
+| `-Detach` | Eject the VHDX after copying | stays mounted |
+
+### Notes
+- Copies with `robocopy /E /COPY:DAT /DCOPY:DAT /XJ /MT:16`. Junction points are skipped.
+- Robocopy exit codes 8 and above are treated as errors (e.g. the disk was too small).
+- To mount later, double‑click the `.vhdx` in File Explorer. To unmount, right‑click the drive and choose **Eject**.
+
+---
+
+## Linux / Unraid: `vhdx_from_folder.sh`
+
+### Requirements
+- **root** (Unraid's SSH and console sessions run as root)
+- `bash`, `find`, `awk`, `sfdisk`, `losetup`, `qemu-img`, `mkntfs`, plus `ntfs-3g` **or** the `ntfs3` kernel driver, and `rsync` (falls back to `cp`)
+
+Stock Unraid includes all of these.
+
+### Usage
+
+```bash
+bash vhdx_from_folder.sh "/mnt/user/Games/Graveyard Keeper 2" -o "/mnt/cache/vhdx/Graveyard.Keeper.2.vhdx"
+bash vhdx_from_folder.sh "/mnt/user/Games/Graveyard Keeper 2" --contents-only -l "Graveyard Keeper 2"
 ```
 
-## Parameters
+> **Quote paths that contain spaces or brackets**, and leave a space before each option. If you write `"My Folder"-o out.vhdx` without the space, the `-o` becomes part of the folder name.
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `SourceFolder` | String | Required | Folder to copy into the VHDX. This is the first positional parameter. |
-| `VhdxPath` | String | `<source parent>\<folder name>.vhdx` | Full path of the VHDX file to create. |
-| `Label` | String | Source folder name | NTFS volume label, up to 32 characters. |
-| `DriveLetter` | String | First free drive letter | Drive letter to assign, such as `V`. |
-| `Fixed` | Switch | Disabled | Creates a fixed/preallocated VHDX instead of an expandable VHDX. |
-| `ExtraPercent` | Integer | `3` | Percentage of additional headroom added to the calculated size. Range: 0–100. |
-| `ExtraMB` | Integer | `128` | Fixed additional headroom in MB for NTFS metadata and journaling. Range: 0–100000. |
-| `ContentsOnly` | Switch | Disabled | Copies the source folder contents directly to the VHDX root instead of creating a folder named after the source. |
-| `Detach` | Switch | Disabled | Detaches/ejects the VHDX after copying. Otherwise, the VHDX remains mounted. |
+### Options
 
-## How It Works
+| Option | Description | Default |
+|---|---|---|
+| `SOURCE_FOLDER` | Folder to package (required) | – |
+| `-o`, `--output PATH` | VHDX to create | `<parent of source>/<FolderName>.vhdx` |
+| `-l`, `--label LABEL` | NTFS volume label (max 32 chars, longer names are cut) | folder name |
+| `--fixed` | Create a preallocated (fixed) VHDX | dynamic |
+| `--extra-percent N` | Safety margin in percent (0–100) | `3` |
+| `--extra-mb N` | Extra headroom in MB | `128` |
+| `--contents-only` | Copy the folder's *contents* to the VHDX root | off |
+| `--method M` | `auto`, `convert` or `nbd` (see below) | `auto` |
+| `--temp-dir DIR` | Where the temporary raw image goes | same folder as the output |
+| `--ntfs-driver D` | `auto`, `ntfs-3g` or `ntfs3` (kernel driver, usually faster) | `auto` (prefers ntfs-3g) |
+| `-h`, `--help` | Show help | – |
 
-1. Validates that the script is running as administrator and that the source folder exists.
-2. Determines the VHDX path and volume label.
-3. Recursively scans the source folder to calculate:
-   - Raw file size
-   - Size on disk using 4 KB NTFS cluster rounding
-   - Approximate NTFS metadata overhead
-   - Configured percentage and fixed-size headroom
-4. Creates and attaches the VHDX through DiskPart.
-5. Creates a primary partition, quickly formats it as NTFS, and assigns a drive letter.
-6. Copies the source using Robocopy.
-7. Leaves the VHDX mounted or detaches it, depending on `-Detach`.
+### How it works
+1. Creates a **sparse raw image**, then writes an MBR partition table and one NTFS partition (starting at 1 MiB, the same layout `diskpart` makes).
+2. Formats the partition with `mkntfs`, mounts it through a loop device, and copies the folder with `rsync`.
+3. Unmounts, showing a live status line while the remaining data is written (MB left, speed, ETA), and converts the image to `.vhdx` with `qemu-img convert`.
 
-## Notes
+**Free space:** the temporary raw image needs about as much free space as the data. If the temp image and the VHDX are on the same drive, you need roughly **2× the folder size** free while the script runs. If there isn't enough room, the script stops before doing anything. Use `--temp-dir` to put the temporary image on another drive.
 
-- The VHDX file must not be located inside the source folder.
-- The script refuses to overwrite an existing VHDX file.
-- The requested drive letter must be free.
-- The script uses a minimum VHDX size of 64 MB.
-- Robocopy is called with `/E`, `/COPY:DAT`, `/DCOPY:DAT`, and junction exclusion.
-- A Robocopy exit code of 8 or greater is treated as a copy failure.
-- If `-Detach` is not used, eject the VHDX through File Explorer when it is no longer needed.
-- Double-click the `.vhdx` file in File Explorer to mount a detached VHDX again.
+### Cancelling
+Press **Ctrl+C once**. Because the unfinished VHDX gets deleted anyway, the script doesn't bother writing out pending data: it drops it, unmounts, deletes the partial file and releases the devices, usually within seconds. Don't press Ctrl+C again while the cleanup message is showing.
 
-## Troubleshooting
+### Unraid tips
+- Unraid's flash drive (`/boot`) can't run scripts directly. Use `bash /boot/scripts/vhdx_from_folder.sh ...`, or copy the script to a share and `chmod +x` it.
+- For speed, write the output (and `--temp-dir`) to a disk or pool path such as `/mnt/cache/...` or `/mnt/disk1/...` rather than `/mnt/user/...`, which goes through Unraid's slower share layer.
+- It works from the **User Scripts** plugin. Use *Run in background* for large folders.
 
-### Script requires administrator privileges
+### What's different from the Windows script
+- There's no `-DriveLetter` option (Linux has no drive letters) and no `-Detach` option: the VHDX is always unmounted and ready to copy to Windows when the script finishes.
+- Symlinks are skipped, like robocopy's `/XJ`. Linux owners and permissions aren't stored, since NTFS has no place for them. Timestamps are kept.
 
-Run PowerShell or Windows Terminal by right-clicking it and selecting **Run as administrator**, then run the script again.
+### ⚠️ About `--method nbd`
+The `nbd` method writes straight into the VHDX through `qemu-nbd`, so it needs no temporary space. However, it is **very slow** (QEMU's VHDX driver flushes on every new block). Worse, if it's interrupted, the kernel's `nbd` device can **hang until the next reboot**: `sync`, `qemu-nbd -d` and array stop all get stuck in `D` state. It is only used when you ask for it explicitly. Prefer the default `convert` method.
 
-### PowerShell execution is disabled
+If you ever end up in that state (`dmesg` shows `nbd0: Possible stuck request` and `qemu-nbd` shows as `<defunct>`):
+1. Kill what can be killed and delete the file: `pkill -9 -f 'ntfs-3g.*vhdx_mnt'`, `umount -l /tmp/vhdx_mnt.*`, `rm -f <file>.vhdx`.
+2. Stop Docker containers and VMs from the web UI. **Don't** press *Stop Array*, because it will hang.
+3. Reboot. Unraid may force the shutdown after its timeout and then run a parity check. That's expected.
 
-Use:
+---
 
-```powershell
-Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
-```
-
-Or execute it once with:
-
-```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\VhdxFromFolder_v.2.ps1 "D:\Some Folder"
-```
-
-### The VHDX cannot be found or mounted
-
-Check that DiskPart completed successfully and that a free drive letter was available. Test different drive-letter assignments with `-DriveLetter V` or another unused letter.
-
-### Robocopy reports errors
-
-The destination may be too small, a file may be locked, or the source may contain inaccessible files. Re-run the script with more headroom using `-ExtraPercent` or `-ExtraMB`.
-
-### VHDX already exists
-
-Rename or move the existing file, or choose a different `-VhdxPath`. The script intentionally refuses to overwrite existing VHDX files.
+## Using the VHDX
+- **Windows:** double‑click the `.vhdx` to mount it, and right‑click → **Eject** to unmount. To mount it automatically at startup, use *Disk Management → Attach VHD* together with a scheduled task, or `Mount-DiskImage` in PowerShell.
+- The volume is ordinary NTFS, so you can add, change or delete files after mounting. The usable space is fixed at creation, though. To grow it, detach it and run `diskpart` → `select vdisk file="X:\path.vhdx"` → `expand vdisk maximum=<MB>`, then attach it and extend the volume in Disk Management.
