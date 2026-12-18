@@ -57,6 +57,9 @@ Options:
       --contents-only     Copy the folder's contents to the VHDX root instead of the folder itself
   -b, --background        Detach and keep running after you close SSH. Output goes to
                           <output name>.log next to the VHDX
+  -f, --foreground        Run attached to the terminal (don't ask about background)
+                          Without -b or -f you are asked at startup; no answer in
+                          10 seconds = background.
       --method M          auto | nbd | convert. Default: auto
       --temp-dir DIR      Where the temporary raw image goes (convert method).
                           Default: same folder as the output
@@ -83,6 +86,7 @@ METHOD="auto"
 TEMP_DIR=""
 NTFS_DRIVER="auto"
 BACKGROUND=0
+FOREGROUND=0
 
 need_arg() { [[ $# -ge 2 && -n "$2" ]] || die "Option $1 needs a value."; }
 
@@ -95,6 +99,7 @@ while [[ $# -gt 0 ]]; do
         --extra-mb)       need_arg "$@"; EXTRA_MB="$2"; shift 2 ;;
         --contents-only)  CONTENTS_ONLY=1; shift ;;
         -b|--background)  BACKGROUND=1; shift ;;
+        -f|--foreground)  FOREGROUND=1; shift ;;
         --method)         need_arg "$@"; METHOD="$2"; shift 2 ;;
         --temp-dir)       need_arg "$@"; TEMP_DIR="$2"; shift 2 ;;
         --ntfs-driver)    need_arg "$@"; NTFS_DRIVER="$2"; shift 2 ;;
@@ -160,6 +165,20 @@ LABEL=${LABEL:0:32}
 # ---------- Background mode: detach from the terminal ----------
 # Relaunch this script in its own session with hang-up (SIGHUP) ignored, so closing
 # SSH doesn't stop it. All checks above already ran here, so errors show up immediately.
+# Ask (default: background after 10 s) unless -b/-f was given or there's no terminal.
+if [[ $BACKGROUND -eq 0 && $FOREGROUND -eq 0 && -z "${VHDX_BG_CHILD:-}" && -t 0 && -t 1 ]]; then
+    ans=""
+    for (( i = 10; i > 0; i-- )); do
+        printf '\r\e[KRun in the background, so it keeps going if SSH disconnects? [Y/n] (Yes in %2ds) ' "$i"
+        if read -r -s -n 1 -t 1 ans; then break; fi
+    done
+    echo
+    case "$ans" in
+        n|N) info "Running in the foreground." ;;
+        *)   BACKGROUND=1 ;;
+    esac
+fi
+
 if [[ $BACKGROUND -eq 1 && -z "${VHDX_BG_CHILD:-}" ]]; then
     command -v setsid >/dev/null 2>&1 || die "setsid not found; can't run in background."
     LOG="${OUTPUT%.*}.log"
@@ -248,7 +267,7 @@ fi
 info "Method: $METHOD"
 
 # ---------- Live status helpers ----------
-MNT=""; LOOPDEV=""; NBDDEV=""; NTFS_PID=""; RAW_TMP=""; STAT_DEV=""
+MNT=""; LOOPDEV=""; NBDDEV=""; NTFS_PID=""; RAW_TMP=""; STAT_DEV=""; CONVERT_PID=""; CONVERT_LOG=""
 CREATED_OUTPUT=0; SUCCESS=0; CLEANING=0
 
 fmt_time() {
@@ -303,6 +322,58 @@ run_bg() {
     return 1
 }
 
+# convert_with_status RAW OUT - qemu-img convert with %, GB done, MB/s and ETA
+convert_with_status() {
+    local raw=$1 out=$2 total start=$SECONDS
+    local pct="0.00" prev_rd=0 rd=0 inst rate=0 pct_rate=0 prev_pct=0 eta left rc
+    # Only allocated data is actually read (holes are skipped), so that's the real workload
+    total=$(( $(stat -c %b -- "$raw") * 512 ))
+    (( total > 0 )) || total=1
+    CONVERT_LOG=$(mktemp /tmp/vhdx_convert.XXXXXX)
+    qemu-img convert -p -f raw -O vhdx -o subformat="$SUBFORMAT" -- "$raw" "$out" >"$CONVERT_LOG" 2>&1 &
+    CONVERT_PID=$!
+    while kill -0 "$CONVERT_PID" 2>/dev/null; do
+        sleep 1 || true
+        # qemu-img prints "    (28.06/100%)" separated by carriage returns; take the latest
+        pct=$(tr '\r' '\n' < "$CONVERT_LOG" | grep -o '[0-9.]*/100%' | tail -n1 | cut -d/ -f1 || true)
+        pct=${pct:-0.00}
+        # bytes read so far by qemu-img (all its threads)
+        rd=$(awk '/^rchar:/ { print $2 }' "/proc/$CONVERT_PID/io" 2>/dev/null || echo "$prev_rd")
+        rd=${rd:-$prev_rd}
+        inst=$(( rd - prev_rd )); prev_rd=$rd
+        if (( inst < 0 )); then inst=0; fi
+        if (( rate == 0 )); then rate=$inst; else rate=$(( (rate * 7 + inst * 3) / 10 )); fi
+        if (( rd > 0 && rate > 0 )); then
+            left=$(( total - rd )); if (( left < 0 )); then left=0; fi
+            eta=$(fmt_time $(( left / rate )))
+        else
+            # fall back to qemu-img's own percentage rate
+            eta=$(awk -v p="$pct" -v q="$prev_pct" -v r="$pct_rate" 'BEGIN {
+                    d = p - q; if (d < 0) d = 0; r = (r == 0) ? d : (r * 0.7 + d * 0.3);
+                    if (r > 0) { s = int((100 - p) / r); printf "%02d:%02d:%02d", s/3600, s%3600/60, s%60 }
+                    else printf "--:--:--" }')
+            pct_rate=$(awk -v p="$pct" -v q="$prev_pct" -v r="$pct_rate" 'BEGIN {
+                    d = p - q; if (d < 0) d = 0; printf "%.4f", (r == 0) ? d : (r * 0.7 + d * 0.3) }')
+        fi
+        prev_pct=$pct
+        printf '\r\e[K  Converting: %6s%%  %s / %s GB  %s MB/s  ETA %s  elapsed %s' "$pct" \
+            "$(awk -v b="$rd" 'BEGIN { printf "%.1f", b / 1073741824 }')" \
+            "$(awk -v b="$total" 'BEGIN { printf "%.1f", b / 1073741824 }')" \
+            "$(awk -v r="$rate" 'BEGIN { printf "%.1f", r / 1048576 }')" \
+            "$eta" "$(fmt_time $(( SECONDS - start )))"
+    done
+    printf '\r\e[K'
+    rc=0; wait "$CONVERT_PID" || rc=$?
+    CONVERT_PID=""
+    if (( rc != 0 )); then
+        tr '\r' '\n' < "$CONVERT_LOG" | grep -v '/100%' >&2
+        rm -f -- "$CONVERT_LOG"; CONVERT_LOG=""
+        die "qemu-img convert failed (exit code $rc)."
+    fi
+    rm -f -- "$CONVERT_LOG"; CONVERT_LOG=""
+    ok "Converted in $(fmt_time $(( SECONDS - start )))."
+}
+
 # ---------- Fast abort: throw everything away without flushing ----------
 # Nothing is written out, because the VHDX is deleted anyway.
 abort_cleanup() {
@@ -311,6 +382,9 @@ abort_cleanup() {
     warn "Aborting - discarding the unfinished VHDX (unwritten data is dropped, not flushed)."
     warn "Cleanup is running - do NOT press Ctrl+C again, it only takes a few seconds."
 
+    # 0. Stop a running qemu-img convert (background jobs don't get Ctrl+C on their own)
+    [[ -n "$CONVERT_PID" ]] && kill -9 "$CONVERT_PID" 2>/dev/null && wait "$CONVERT_PID" 2>/dev/null
+    [[ -n "$CONVERT_LOG" ]] && rm -f -- "$CONVERT_LOG"
     # 1. nbd: kill the qemu-nbd server first, so pending writes fail instantly instead of
     #    trickling through qemu's slow VHDX driver.
     if [[ -n "$NBDDEV" ]]; then
@@ -447,8 +521,9 @@ if [[ $CONTENTS_ONLY -eq 1 ]]; then info "Copying contents to the VHDX root ..."
 if [[ $HAVE_RSYNC -eq 1 ]]; then
     # -r recursive, -t timestamps. No -l: symlinks are skipped (Windows can't use them anyway).
     # No owner/group/perms: NTFS without user mapping can't store Linux permissions.
+    # --no-inc-recursive: list all files first so the progress percentage and ETA are stable.
     set +e
-    rsync -rt --no-perms --no-owner --no-group --info=progress2 -- "$SRC/" "$TARGET/"
+    rsync -rt --no-perms --no-owner --no-group --no-inc-recursive --info=progress2 -- "$SRC/" "$TARGET/"
     rc=$?
     set -e
     case $rc in
@@ -489,7 +564,7 @@ if [[ "$METHOD" == "nbd" ]]; then
 else
     info "Converting raw image to VHDX ($SUBFORMAT): $OUTPUT"
     CREATED_OUTPUT=1
-    qemu-img convert -p -f raw -O vhdx -o subformat="$SUBFORMAT" -- "$RAW_TMP" "$OUTPUT"
+    convert_with_status "$RAW_TMP" "$OUTPUT"
     rm -f -- "$RAW_TMP"; RAW_TMP=""
 fi
 

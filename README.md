@@ -105,7 +105,8 @@ bash vhdx_from_folder.sh "/mnt/user/Games/Graveyard Keeper 2" --contents-only -l
 | `--extra-percent N` | Safety margin in percent (0–100) | `3` |
 | `--extra-mb N` | Extra headroom in MB | `128` |
 | `--contents-only` | Copy the folder's *contents* to the VHDX root | off |
-| `-b`, `--background` | Keep running after you close SSH; output goes to `<name>.log` next to the VHDX | off |
+| `-b`, `--background` | Keep running after you close SSH; output goes to `<name>.log` next to the VHDX | asked at startup |
+| `-f`, `--foreground` | Stay attached to the terminal, without asking | asked at startup |
 | `--method M` | `auto`, `convert` or `nbd` (see below) | `auto` |
 | `--temp-dir DIR` | Where the temporary raw image goes | same folder as the output |
 | `--ntfs-driver D` | `auto`, `ntfs-3g` or `ntfs3` (kernel driver, usually faster) | `auto` (prefers ntfs-3g) |
@@ -114,7 +115,10 @@ bash vhdx_from_folder.sh "/mnt/user/Games/Graveyard Keeper 2" --contents-only -l
 ### How it works
 1. Creates a **sparse raw image**, then writes an MBR partition table and one NTFS partition (starting at 1 MiB, the same layout `diskpart` makes).
 2. Formats the partition with `mkntfs`, mounts it through a loop device, and copies the folder with `rsync`.
-3. Unmounts, showing a live status line while the remaining data is written (MB left, speed, ETA), and converts the image to `.vhdx` with `qemu-img convert`.
+3. Unmounts, showing a live status line while the remaining data is written (MB left, speed, ETA), and converts the image to `.vhdx` with `qemu-img convert`. The conversion has its own status line:
+   ```
+   Converting:  28.06%  12.7 / 45.1 GB  143.2 MB/s  ETA 00:03:51  elapsed 00:01:30
+   ```
 
 **Free space:** the temporary raw image needs about as much free space as the data. If the temp image and the VHDX are on the same drive, you need roughly **2× the folder size** free while the script runs. If there isn't enough room, the script stops before doing anything. Use `--temp-dir` to put the temporary image on another drive.
 
@@ -123,6 +127,14 @@ bash vhdx_from_folder.sh "/mnt/user/Games/Graveyard Keeper 2" --contents-only -l
 ```bash
 bash vhdx_from_folder.sh "/mnt/user/Games/Some Game" -o "/mnt/cache/vhdx/Some Game.vhdx" --background
 ```
+
+Without `-b` or `-f`, the script asks at startup:
+
+```
+Run in the background, so it keeps going if SSH disconnects? [Y/n] (Yes in 10s)
+```
+
+Press **n** to stay in the foreground, or press Enter or just wait for background mode. If there's no terminal (for example the User Scripts plugin), it runs in the foreground without asking.
 
 The script checks everything first, then detaches and prints its PID and log file:
 
