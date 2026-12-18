@@ -18,7 +18,8 @@
 #            No temporary space needed. Needs the "nbd" kernel module.
 #   convert  Builds a sparse raw image, then converts it to .vhdx with qemu-img.
 #            Needs temporary free space about equal to the data size.
-#   auto     (default) uses nbd when available, otherwise convert.
+#   auto     (default) uses convert; stops with a message if there is no room for
+#            the temporary image. nbd is only used when asked for explicitly.
 #
 # Requirements (all present on a stock Unraid 6.x/7.x unless noted):
 #   root, bash, find, awk, sfdisk, losetup, qemu-img (and qemu-nbd for nbd),
@@ -54,6 +55,8 @@ Options:
       --method M          auto | nbd | convert. Default: auto
       --temp-dir DIR      Where the temporary raw image goes (convert method).
                           Default: same folder as the output
+      --ntfs-driver D     auto | ntfs-3g | ntfs3 (kernel driver, usually faster).
+                          Default: auto (ntfs-3g if installed)
   -h, --help              Show this help
 EOF
 }
@@ -73,6 +76,7 @@ EXTRA_MB=128
 CONTENTS_ONLY=0
 METHOD="auto"
 TEMP_DIR=""
+NTFS_DRIVER="auto"
 
 need_arg() { [[ $# -ge 2 && -n "$2" ]] || die "Option $1 needs a value."; }
 
@@ -86,6 +90,7 @@ while [[ $# -gt 0 ]]; do
         --contents-only)  CONTENTS_ONLY=1; shift ;;
         --method)         need_arg "$@"; METHOD="$2"; shift 2 ;;
         --temp-dir)       need_arg "$@"; TEMP_DIR="$2"; shift 2 ;;
+        --ntfs-driver)    need_arg "$@"; NTFS_DRIVER="$2"; shift 2 ;;
         -h|--help)        usage; exit 0 ;;
         --)               shift; [[ $# -gt 0 ]] && { SOURCE="$1"; shift; } ;;
         -*)               usage >&2; die "Unknown option: $1" ;;
@@ -98,6 +103,7 @@ done
 [[ "$EXTRA_PERCENT" =~ ^[0-9]+$ ]] && (( EXTRA_PERCENT <= 100 )) || die "--extra-percent must be 0-100."
 [[ "$EXTRA_MB" =~ ^[0-9]+$ ]] && (( EXTRA_MB <= 100000 )) || die "--extra-mb must be 0-100000."
 [[ "$METHOD" =~ ^(auto|nbd|convert)$ ]] || die "--method must be auto, nbd or convert."
+[[ "$NTFS_DRIVER" =~ ^(auto|ntfs-3g|ntfs3)$ ]] || die "--ntfs-driver must be auto, ntfs-3g or ntfs3."
 
 # ---------- Root check ----------
 if [[ $EUID -ne 0 ]]; then
@@ -109,13 +115,15 @@ fi
 for cmd in find awk sfdisk losetup mkntfs mount umount qemu-img; do
     command -v "$cmd" >/dev/null 2>&1 || die "Required command not found: $cmd"
 done
-if command -v ntfs-3g >/dev/null 2>&1; then
-    NTFS_MOUNT="ntfs-3g"
-elif grep -qw ntfs3 /proc/filesystems 2>/dev/null || modprobe ntfs3 2>/dev/null; then
-    NTFS_MOUNT="ntfs3"
-else
-    die "No way to mount NTFS read-write (neither ntfs-3g nor the ntfs3 kernel driver found)."
-fi
+have_ntfs3()  { grep -qw ntfs3 /proc/filesystems 2>/dev/null || modprobe ntfs3 2>/dev/null; }
+have_ntfs3g() { command -v ntfs-3g >/dev/null 2>&1; }
+case "$NTFS_DRIVER" in
+    ntfs-3g) have_ntfs3g || die "ntfs-3g not found."; NTFS_MOUNT="ntfs-3g" ;;
+    ntfs3)   have_ntfs3  || die "The ntfs3 kernel driver is not available."; NTFS_MOUNT="ntfs3" ;;
+    *)       if have_ntfs3g; then NTFS_MOUNT="ntfs-3g"
+             elif have_ntfs3; then NTFS_MOUNT="ntfs3"
+             else die "No way to mount NTFS read-write (neither ntfs-3g nor the ntfs3 kernel driver found)."; fi ;;
+esac
 HAVE_RSYNC=0
 command -v rsync >/dev/null 2>&1 && HAVE_RSYNC=1
 
@@ -181,40 +189,143 @@ nbd_available() {
     [[ -e /dev/nbd0 ]]
 }
 
+free_bytes() { df -PB1 -- "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
+
 if [[ "$METHOD" == "auto" ]]; then
-    if nbd_available; then METHOD="nbd"; else METHOD="convert"; fi
+    # convert is much faster (plain loop file); nbd goes through qemu's slow VHDX
+    # driver, so only use it when there isn't room for the temporary raw image.
+    _tmp="${TEMP_DIR:-$OUT_DIR}"; mkdir -p -- "$_tmp"
+    _need=$(( SIZE_ON_DISK + 256 * 1024 * 1024 ))
+    if [[ "$(df -P -- "$_tmp" | awk 'NR==2{print $1}')" == "$(df -P -- "$OUT_DIR" | awk 'NR==2{print $1}')" ]]; then
+        _need=$(( SIZE_ON_DISK * 2 + 512 * 1024 * 1024 ))
+    fi
+    _free=$(free_bytes "$_tmp"); _free=${_free:-0}
+    if (( _free >= _need )); then
+        METHOD="convert"
+    else
+        die "Not enough free space for the temporary raw image: need ~$(( _need / 1073741824 + 1 )) GB in $_tmp, have $(( _free / 1073741824 )) GB.
+       Free up space, use --temp-dir on another drive, or (not recommended) --method nbd."
+    fi
 elif [[ "$METHOD" == "nbd" ]]; then
     nbd_available || die "nbd method requested but qemu-nbd or the nbd kernel module is unavailable."
+    warn "WARNING: the nbd method is very slow, and if it is interrupted the kernel nbd device can"
+    warn "         hang until the next reboot. Use --method convert whenever you have the space."
 fi
 info "Method: $METHOD"
 
-# ---------- Cleanup on exit/failure ----------
-MNT=""; LOOPDEV=""; NBDDEV=""; RAW_TMP=""; CREATED_OUTPUT=0; SUCCESS=0
+# ---------- Live status helpers ----------
+MNT=""; LOOPDEV=""; NBDDEV=""; NTFS_PID=""; RAW_TMP=""; STAT_DEV=""
+CREATED_OUTPUT=0; SUCCESS=0; CLEANING=0
+
+fmt_time() {
+    local s=$1
+    printf '%02d:%02d:%02d' $(( s / 3600 )) $(( s % 3600 / 60 )) $(( s % 60 ))
+}
+dirty_bytes() {   # data still waiting in RAM to be written (system-wide, approximate)
+    awk '/^(Dirty|Writeback):/ { s += $2 } END { printf "%.0f\n", s * 1024 }' /proc/meminfo
+}
+written_bytes() { # bytes written so far to the device we're flushing to
+    if [[ -n "$STAT_DEV" && -r "/sys/block/$STAT_DEV/stat" ]]; then
+        awk '{ printf "%.0f\n", $7 * 512 }' "/sys/block/$STAT_DEV/stat"
+    else
+        echo 0
+    fi
+}
+
+# wait_status PID LABEL [TIMEOUT_SECONDS]
+# Shows a live line (data left, speed, ETA, elapsed) until PID exits.
+# Returns 0 when PID has exited, 1 if TIMEOUT was reached first.
+wait_status() {
+    local pid=$1 label=$2 timeout=${3:-0} start=$SECONDS
+    local prev cur inst rate=0 left eta
+    prev=$(written_bytes)
+    while kill -0 "$pid" 2>/dev/null; do
+        if (( timeout > 0 && SECONDS - start >= timeout )); then
+            printf '\r\e[K'; return 1
+        fi
+        sleep 1 || true
+        cur=$(written_bytes); inst=$(( cur - prev )); prev=$cur
+        if (( inst < 0 )); then inst=0; fi
+        if (( rate == 0 )); then rate=$inst; else rate=$(( (rate * 7 + inst * 3) / 10 )); fi
+        left=$(dirty_bytes)
+        if (( rate > 0 )); then eta=$(fmt_time $(( left / rate ))); else eta="--:--:--"; fi
+        printf '\r\e[K  %s: ~%s MB left, %s MB/s, ETA %s, elapsed %s' "$label" \
+            $(( left / 1048576 )) "$(awk -v r="$rate" 'BEGIN { printf "%.1f", r / 1048576 }')" \
+            "$eta" "$(fmt_time $(( SECONDS - start )))"
+    done
+    printf '\r\e[K'
+    return 0
+}
+
+# run_bg TIMEOUT LABEL CMD...  - run a step in the background with a live status line
+run_bg() {
+    local timeout=$1 label=$2; shift 2
+    "$@" >/dev/null 2>&1 &
+    local pid=$!
+    if wait_status "$pid" "$label" "$timeout"; then
+        wait "$pid" 2>/dev/null; return $?
+    fi
+    warn "  $label is still running after ${timeout}s - continuing without it."
+    return 1
+}
+
+# ---------- Fast abort: throw everything away without flushing ----------
+# Nothing is written out, because the VHDX is deleted anyway.
+abort_cleanup() {
+    local p
+    warn ""
+    warn "Aborting - discarding the unfinished VHDX (unwritten data is dropped, not flushed)."
+    warn "Cleanup is running - do NOT press Ctrl+C again, it only takes a few seconds."
+
+    # 1. nbd: kill the qemu-nbd server first, so pending writes fail instantly instead of
+    #    trickling through qemu's slow VHDX driver.
+    if [[ -n "$NBDDEV" ]]; then
+        p=$(cat "/sys/block/${NBDDEV##*/}/pid" 2>/dev/null)
+        [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null
+        pkill -9 -f -- "qemu-nbd --connect=$NBDDEV " 2>/dev/null
+    fi
+    # 2. Kill the ntfs-3g driver (drops its buffers) and detach the mount
+    [[ -n "$NTFS_PID" ]] && kill -9 "$NTFS_PID" 2>/dev/null
+    if [[ -n "$MNT" ]]; then
+        run_bg 30 "Unmounting" umount -l "$MNT"
+        rmdir "$MNT" 2>/dev/null
+    fi
+    # 3. Delete the files now: unwritten data of a deleted file is simply discarded
+    [[ -n "$RAW_TMP" ]] && rm -f -- "$RAW_TMP"
+    if [[ $CREATED_OUTPUT -eq 1 ]]; then
+        rm -f -- "$OUTPUT" && warn "Deleted incomplete $OUTPUT"
+    fi
+    # 4. Release the loop and nbd devices
+    [[ -n "$LOOPDEV" ]] && run_bg 30 "Releasing $LOOPDEV" losetup -d "$LOOPDEV"
+    [[ -n "$NBDDEV" ]]  && run_bg 30 "Releasing $NBDDEV" qemu-nbd -d "$NBDDEV"
+
+    # Report anything that couldn't be released
+    local left=()
+    [[ -n "$MNT" ]] && mountpoint -q "$MNT" 2>/dev/null && left+=("mount $MNT")
+    [[ -n "$LOOPDEV" ]] && losetup "$LOOPDEV" >/dev/null 2>&1 && left+=("loop device $LOOPDEV")
+    if [[ -n "$NBDDEV" && "$(cat "/sys/block/${NBDDEV##*/}/size" 2>/dev/null)" != "0" ]]; then
+        left+=("nbd device $NBDDEV")
+    fi
+    if (( ${#left[@]} )); then
+        warn "Still busy (the kernel releases these on its own): ${left[*]}"
+    else
+        ok "Cleanup complete."
+    fi
+}
 
 cleanup() {
     local rc=$?
     set +e
-    if [[ -n "$MNT" ]]; then
-        if mountpoint -q "$MNT"; then
-            sync
-            umount "$MNT" 2>/dev/null || { sleep 2; umount "$MNT" 2>/dev/null; } || umount -l "$MNT"
-        fi
-        rmdir "$MNT" 2>/dev/null
-    fi
-    [[ -n "$LOOPDEV" ]] && losetup -d "$LOOPDEV" 2>/dev/null
-    if [[ -n "$NBDDEV" ]]; then
-        blockdev --flushbufs "$NBDDEV" 2>/dev/null
-        qemu-nbd -d "$NBDDEV" >/dev/null 2>&1
-    fi
-    [[ -n "$RAW_TMP" ]] && rm -f -- "$RAW_TMP"
-    if [[ $SUCCESS -ne 1 && $CREATED_OUTPUT -eq 1 ]]; then
-        warn "Failed (exit $rc) - removing incomplete $OUTPUT"
-        rm -f -- "$OUTPUT"
+    trap 'printf "\n"; warn "Cleanup is running - please wait, do NOT press Ctrl+C again."' INT TERM HUP
+    CLEANING=1
+    if [[ $SUCCESS -ne 1 ]]; then
+        abort_cleanup
+        [[ $rc -eq 0 ]] && rc=1
     fi
     exit "$rc"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
 
 # ---------- Free-space check ----------
 need_bytes=$(( SIZE_ON_DISK + 256 * 1024 * 1024 ))
@@ -278,11 +389,17 @@ mkntfs -Q -F -q -L "$LABEL" -c "$CLUSTER" -s 512 \
 # ---------- Mount ----------
 MNT=$(mktemp -d /tmp/vhdx_mnt.XXXXXX)
 if [[ "$NTFS_MOUNT" == "ntfs-3g" ]]; then
-    ntfs-3g -o rw,big_writes "$LOOPDEV" "$MNT" 2>/dev/null || ntfs-3g -o rw "$LOOPDEV" "$MNT"
+    ntfs-3g -o rw,noatime,big_writes "$LOOPDEV" "$MNT" 2>/dev/null || ntfs-3g -o rw,noatime "$LOOPDEV" "$MNT"
 else
-    mount -t ntfs3 -o rw "$LOOPDEV" "$MNT"
+    mount -t ntfs3 -o rw,noatime "$LOOPDEV" "$MNT"
+fi
+if [[ "$NTFS_MOUNT" == "ntfs-3g" ]]; then
+    for p in $(pgrep -x ntfs-3g); do
+        tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qF -- " $MNT" && NTFS_PID=$p
+    done
 fi
 ok "Mounted at $MNT ($NTFS_MOUNT)"
+info "Press Ctrl+C at any time to cancel; the unfinished VHDX is deleted automatically."
 
 # ---------- Copy ----------
 if [[ $CONTENTS_ONLY -eq 1 ]]; then
@@ -311,15 +428,29 @@ else
 fi
 ok "Copy finished."
 
-# ---------- Unmount / finalize ----------
-info "Unmounting ..."
-sync
-umount "$MNT"
+# ---------- Unmount / finalize (with live status) ----------
+# Data rsync "finished" may still sit in RAM; it has to reach the disk before detaching.
+if [[ -n "$NBDDEV" ]]; then STAT_DEV="${NBDDEV##*/}"; else STAT_DEV="${LOOPDEV##*/}"; fi
+info "Writing remaining data to the VHDX and unmounting (Ctrl+C here cancels and deletes the VHDX) ..."
+
+umount "$MNT" &
+_pid=$!
+wait_status "$_pid" "Unmounting"
+wait "$_pid" || die "Unmount failed."
+# ntfs-3g keeps writing for a moment after umount returns; wait for it to exit
+if [[ -n "$NTFS_PID" ]]; then
+    wait_status "$NTFS_PID" "Finishing ntfs-3g"
+fi
+NTFS_PID=""
 rmdir "$MNT"; MNT=""
+
+blockdev --flushbufs "$LOOPDEV" &
+_pid=$!; wait_status "$_pid" "Flushing $LOOPDEV"; wait "$_pid" || true
 losetup -d "$LOOPDEV"; LOOPDEV=""
 
 if [[ "$METHOD" == "nbd" ]]; then
-    blockdev --flushbufs "$NBDDEV" 2>/dev/null || true
+    blockdev --flushbufs "$NBDDEV" &
+    _pid=$!; wait_status "$_pid" "Flushing $NBDDEV"; wait "$_pid" || true
     qemu-nbd -d "$NBDDEV" >/dev/null; NBDDEV=""
 else
     info "Converting raw image to VHDX ($SUBFORMAT): $OUTPUT"
