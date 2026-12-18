@@ -36,10 +36,13 @@
 # Examples:
 #   ./vhdx_from_folder.sh "/mnt/user/Games/Graveyard Keeper 2" -o "/mnt/cache/vhdx/Graveyard.Keeper.2.vhdx"
 #   ./vhdx_from_folder.sh "/mnt/user/Games/Graveyard Keeper 2" --contents-only
+#   ./vhdx_from_folder.sh "/mnt/user/Games/Graveyard Keeper 2" --background   # survives closing SSH
 
 set -Eeuo pipefail
 
 SCRIPT_NAME=$(basename "$0")
+SCRIPT_PATH=$(realpath -- "$0")
+ORIG_ARGS=("$@")
 
 usage() {
     cat <<EOF
@@ -52,6 +55,8 @@ Options:
       --extra-percent N   Safety margin in percent (0-100). Default: 3
       --extra-mb N        Extra headroom in MB for NTFS metadata/journal. Default: 128
       --contents-only     Copy the folder's contents to the VHDX root instead of the folder itself
+  -b, --background        Detach and keep running after you close SSH. Output goes to
+                          <output name>.log next to the VHDX
       --method M          auto | nbd | convert. Default: auto
       --temp-dir DIR      Where the temporary raw image goes (convert method).
                           Default: same folder as the output
@@ -77,6 +82,7 @@ CONTENTS_ONLY=0
 METHOD="auto"
 TEMP_DIR=""
 NTFS_DRIVER="auto"
+BACKGROUND=0
 
 need_arg() { [[ $# -ge 2 && -n "$2" ]] || die "Option $1 needs a value."; }
 
@@ -88,6 +94,7 @@ while [[ $# -gt 0 ]]; do
         --extra-percent)  need_arg "$@"; EXTRA_PERCENT="$2"; shift 2 ;;
         --extra-mb)       need_arg "$@"; EXTRA_MB="$2"; shift 2 ;;
         --contents-only)  CONTENTS_ONLY=1; shift ;;
+        -b|--background)  BACKGROUND=1; shift ;;
         --method)         need_arg "$@"; METHOD="$2"; shift 2 ;;
         --temp-dir)       need_arg "$@"; TEMP_DIR="$2"; shift 2 ;;
         --ntfs-driver)    need_arg "$@"; NTFS_DRIVER="$2"; shift 2 ;;
@@ -149,6 +156,33 @@ mkdir -p -- "$OUT_DIR"
 [[ -n "$LABEL" ]] || LABEL="$FOLDER_NAME"
 LABEL=${LABEL//\"/}
 LABEL=${LABEL:0:32}
+
+# ---------- Background mode: detach from the terminal ----------
+# Relaunch this script in its own session with hang-up (SIGHUP) ignored, so closing
+# SSH doesn't stop it. All checks above already ran here, so errors show up immediately.
+if [[ $BACKGROUND -eq 1 && -z "${VHDX_BG_CHILD:-}" ]]; then
+    command -v setsid >/dev/null 2>&1 || die "setsid not found; can't run in background."
+    LOG="${OUTPUT%.*}.log"
+    : > "$LOG" || die "Can't write log file: $LOG"
+    VHDX_BG_CHILD=1 setsid nohup bash "$SCRIPT_PATH" "${ORIG_ARGS[@]}" </dev/null >>"$LOG" 2>&1 &
+    BG_PID=$!
+    sleep 2
+    if ! kill -0 "$BG_PID" 2>/dev/null; then
+        cat "$LOG" >&2
+        die "Background run exited straight away (see above)."
+    fi
+    ok "Running in the background (PID $BG_PID). You can close SSH now."
+    echo
+    echo "  Watch progress:  tail -f \"$LOG\"      (Ctrl+C only stops watching)"
+    echo "  Still running?   ps -p $BG_PID"
+    echo "  Cancel:          kill -TERM -- -$BG_PID      (deletes the unfinished VHDX)"
+    echo
+    exit 0
+fi
+if [[ -n "${VHDX_BG_CHILD:-}" ]]; then
+    echo "=== $(date '+%F %T')  PID $$  background run: $SCRIPT_NAME ${ORIG_ARGS[*]}"
+    echo "=== Cancel with: kill -TERM -- -$$"
+fi
 
 # ---------- Measure "size on disk" ----------
 # The new volume uses 4 KB clusters, so round each file up to that.

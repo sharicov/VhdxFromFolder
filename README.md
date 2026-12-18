@@ -105,6 +105,7 @@ bash vhdx_from_folder.sh "/mnt/user/Games/Graveyard Keeper 2" --contents-only -l
 | `--extra-percent N` | Safety margin in percent (0–100) | `3` |
 | `--extra-mb N` | Extra headroom in MB | `128` |
 | `--contents-only` | Copy the folder's *contents* to the VHDX root | off |
+| `-b`, `--background` | Keep running after you close SSH; output goes to `<name>.log` next to the VHDX | off |
 | `--method M` | `auto`, `convert` or `nbd` (see below) | `auto` |
 | `--temp-dir DIR` | Where the temporary raw image goes | same folder as the output |
 | `--ntfs-driver D` | `auto`, `ntfs-3g` or `ntfs3` (kernel driver, usually faster) | `auto` (prefers ntfs-3g) |
@@ -117,8 +118,24 @@ bash vhdx_from_folder.sh "/mnt/user/Games/Graveyard Keeper 2" --contents-only -l
 
 **Free space:** the temporary raw image needs about as much free space as the data. If the temp image and the VHDX are on the same drive, you need roughly **2× the folder size** free while the script runs. If there isn't enough room, the script stops before doing anything. Use `--temp-dir` to put the temporary image on another drive.
 
+### Running in the background (survives closing SSH)
+
+```bash
+bash vhdx_from_folder.sh "/mnt/user/Games/Some Game" -o "/mnt/cache/vhdx/Some Game.vhdx" --background
+```
+
+The script checks everything first, then detaches and prints its PID and log file:
+
+```bash
+tail -f "/mnt/cache/vhdx/Some Game.log"   # watch progress (Ctrl+C only stops watching)
+ps -p <PID>                                 # still running?
+kill -TERM -- -<PID>                        # cancel and delete the unfinished VHDX
+```
+
+Note the `-` in front of the PID in the cancel command. It sends the signal to the script *and* rsync together.
+
 ### Cancelling
-Press **Ctrl+C once**. Because the unfinished VHDX gets deleted anyway, the script doesn't bother writing out pending data: it drops it, unmounts, deletes the partial file and releases the devices, usually within seconds. Don't press Ctrl+C again while the cleanup message is showing.
+In a normal (foreground) run, press **Ctrl+C once**. In background mode, use the `kill` command above. Because the unfinished VHDX gets deleted anyway, the script doesn't bother writing out pending data: it drops it, unmounts, deletes the partial file and releases the devices, usually within seconds. Don't press Ctrl+C again while the cleanup message is showing.
 
 ### Unraid tips
 - Unraid's flash drive (`/boot`) can't run scripts directly. Use `bash /boot/scripts/vhdx_from_folder.sh ...`, or copy the script to a share and `chmod +x` it.
